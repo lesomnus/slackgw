@@ -75,7 +75,7 @@ func run() error {
 		}
 		handler = gateway.New(c, auth, token, log)
 	}
-	srv := &http.Server{Addr: *addr, Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	srv := &http.Server{Addr: *addr, Handler: handler, ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()

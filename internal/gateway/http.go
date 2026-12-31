@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 type server struct {
@@ -36,23 +35,21 @@ func New(c *Config, a *Auth, token string, logger *slog.Logger) http.Handler {
 func (s *server) send(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusBadRequest
 	var grant, principal, ts string
+	sent := 0
 	defer func() {
-		s.log.Info("message", "grant", grant, "principal", principal, "status", status, "ts", ts)
+		s.log.Info("message", "grant", grant, "principal", principal, "status", status, "ts", ts, "sent", sent)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if status == 200 {
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": ts})
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": ts, "sent": sent})
 		} else {
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(status)})
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(status), "sent": sent})
 		}
 	}()
-	var msg struct {
-		Grant string `json:"grant"`
-		Text  string `json:"text"`
-	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
+	var msg message
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
 	d.DisallowUnknownFields()
-	if d.Decode(&msg) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(msg.Text) == "" || utf8.RuneCountInString(msg.Text) > 3000 {
+	if d.Decode(&msg) != nil || d.Decode(new(any)) != io.EOF || !msg.valid() {
 		return
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -66,7 +63,7 @@ func (s *server) send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant = g.Name
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	var err error
 	principal, err = s.auth.check(ctx, g, token)
@@ -77,10 +74,27 @@ func (s *server) send(w http.ResponseWriter, r *http.Request) {
 		status = 503
 	case principal == "":
 		status = 403
+	case len(msg.Replies) > 0 && !g.AllowReplies:
+		status = 403
 	case !g.limiter.Allow():
 		status = 429
 	default:
-		ts, status = s.post(ctx, w, g, msg.Text)
+		ts, status = s.post(ctx, w, g, msg.content, "")
+		if status != 200 {
+			return
+		}
+		sent++
+		for _, reply := range msg.Replies {
+			if err := g.limiter.Wait(ctx); err != nil {
+				status = 429
+				return
+			}
+			_, status = s.post(ctx, w, g, reply, ts)
+			if status != 200 {
+				return
+			}
+			sent++
+		}
 	}
 }
 
@@ -88,16 +102,19 @@ func plain(text string) map[string]string {
 	return map[string]string{"type": "plain_text", "text": text}
 }
 
-func (s *server) post(ctx context.Context, w http.ResponseWriter, g Grant, text string) (string, int) {
+func (s *server) post(ctx context.Context, w http.ResponseWriter, g Grant, c content, parent string) (string, int) {
 	// The notification fallback contains no caller input. Never accept raw blocks.
-	body, _ := json.Marshal(map[string]any{
+	label := g.Display
+	payload := map[string]any{
 		"channel": g.Channel, "text": g.Display, "mrkdwn": false, "parse": "none",
 		"unfurl_links": false, "unfurl_media": false,
-		"blocks": []any{
-			map[string]any{"type": "header", "text": plain(g.Display)},
-			map[string]any{"type": "section", "text": plain(text)},
-		},
-	})
+	}
+	if parent != "" {
+		payload["thread_ts"] = parent
+		label = ""
+	}
+	payload["blocks"] = c.blocks(label)
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://slack.com/api/chat.postMessage", bytes.NewReader(body))
 	if err != nil {
 		return "", 502

@@ -41,11 +41,39 @@ Content-Type: application/json
 {"grant":"monitoring","text":"Backup completed"}
 ```
 
-Only these two fields are accepted. The text must be nonblank, with at most
-3,000 Unicode code points and a total request size up to 32 KiB. The gateway
+The text must be nonblank, with at most
+3,000 Unicode code points and a total request size up to 256 KiB. The gateway
 creates a Block Kit plain-text header and section. The notification fallback
 contains only the trusted service label. The sender cannot supply a channel,
 blocks, a display name or Slack formatting.
+
+### Structured messages
+
+Send optional plain-text fields, a context line and a table. The first
+row contains headings. The first column wraps and the rest align right.
+
+```json
+{
+  "grant": "monitoring",
+  "text": "Weekly traffic",
+  "fields": ["Requests\n12,840", "Sites\n8"],
+  "context": "Last seven days",
+  "replies": [
+    {"text": "By site", "table": [["Site", "Requests"], ["example.org", "12,840"]]}
+  ]
+}
+```
+
+Each message allows up to ten fields of 2,000 characters each, one context
+line of 2,000 characters and one rectangular table of 2–100 rows, 1–20
+columns and 10,000 characters total (1,000 per cell). Send a list of up
+to 15 replies with the same content schema. The gateway validates all pages
+before posting. Threading requires explicit `allowReplies: true` and
+`perMinute: 60` on the grant. Each reply consumes quota and is sent only
+under the parent created by that request. The gateway paces delivery within
+a 45-second deadline. Responses include `sent`, the number of acknowledged
+messages. Do not replay a partially delivered batch automatically.
+The GitHub Action accepts simple text. Use HTTP for structured requests.
 
 | HTTP | Meaning |
 | --- | --- |

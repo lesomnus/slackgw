@@ -174,7 +174,7 @@ func TestSlackErrors(t *testing.T) {
 		s := server{client: &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"ok":false,"error":"invalid_auth"}`))}, nil
 		})}}
-		_, got := s.post(t.Context(), httptest.NewRecorder(), Grant{}, "test")
+		_, got := s.post(t.Context(), httptest.NewRecorder(), Grant{}, content{Text: "test"}, "")
 		if status == 429 && got != 429 || status != 429 && got != 502 {
 			t.Fatal(got)
 		}
