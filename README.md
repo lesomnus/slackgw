@@ -142,3 +142,20 @@ Give the job `permissions: {id-token: write}`. This example step uses Python
     with urllib.request.urlopen(request, timeout=20) as response:
         print(response.status)
 ```
+
+## Container
+
+The image supports Linux on amd64 and arm64. Mount a policy file at
+`/config.yaml`. The process runs as UID 65532 and listens on port 8080.
+Pass `SLACK_BOT_TOKEN` at runtime. To validate a local file without a token:
+
+```sh
+docker run --rm -v "$PWD/examples/config.yaml:/config.yaml:ro" \
+  ghcr.io/lesomnus/slackgw:latest -check
+```
+
+Use the image digest for reproducible deployments.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
