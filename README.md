@@ -1,0 +1,144 @@
+# slackgw
+
+Send plain text to Slack from Kubernetes pods and GitHub Actions. One gateway
+holds the bot token. A YAML grant binds one workload identity to one channel,
+a service label and a send rate. All messages appear under the same bot.
+
+## Run
+
+Use Go 1.27 or build the Dockerfile. Install a Slack bot with
+[`chat:write`](https://docs.slack.dev/reference/methods/chat.postMessage/)
+and invite it to the destination channels. Inject its bot token through
+`SLACK_BOT_TOKEN` from your secret manager. Keep it out of YAML and logs.
+
+```sh
+go test -race ./...
+go build ./cmd/slackgw
+./slackgw -check -config examples/config.yaml
+cp examples/config.yaml config.yaml
+# Edit the copy for your environment before starting.
+./slackgw -config config.yaml -listen 127.0.0.1:8080
+```
+
+`-check` performs offline validation. The [example](examples/config.yaml)
+contains both identity types. Remove Kubernetes grants when running outside
+a cluster. GitHub-only mode needs no Kubernetes credentials. Restart after
+changing grants or rotating the bot token.
+
+The server speaks HTTP. Place it behind a TLS terminator and restrict direct
+access. Limit incoming requests at the edge, including invalid credentials.
+Disable logging of authorization headers and request bodies at proxies.
+Use a distinct audience for each deployment. The health probe
+`GET /healthz` returns 204 and does not check Slack.
+
+## Send
+
+```http
+POST /v1/messages
+Authorization: Bearer <workload JWT>
+Content-Type: application/json
+
+{"grant":"monitoring","text":"Backup completed"}
+```
+
+Only these two fields are accepted. The text must be nonblank, with at most
+3,000 Unicode code points and a total request size up to 32 KiB. The gateway
+creates a Block Kit plain-text header and section. The notification fallback
+contains only the trusted service label. The sender cannot supply a channel,
+blocks, a display name or Slack formatting.
+
+| HTTP | Meaning |
+| --- | --- |
+| 200 | Slack accepted the message, e.g. `{"ok":true,"ts":"1.23"}` |
+| 400 | Invalid payload or size |
+| 401 | Missing or unverifiable credential |
+| 403 | Unknown grant or identity mismatch |
+| 429 | Local or Slack rate limit |
+| 502 | Slack delivery failed or could not be confirmed |
+| 503 | Kubernetes review unavailable |
+
+Each grant has a per-process token bucket of size one. `perMinute: 10`
+allows one send every six seconds. Replicas have independent limits and
+multiple grants may share Slack's channel limit. Failed attempts consume
+capacity. Delivery is synchronous with no queue, deduplication or automatic
+retries. Retrying after an ambiguous failure may duplicate a message.
+
+JSON audit records include the grant, authorized principal, status and Slack
+timestamp. They omit credentials, message bodies and upstream error bodies.
+
+## Kubernetes
+
+Run the gateway with the [reviewer service account](examples/reviewer.yaml)
+and its normal in-cluster API credentials. Only the gateway needs permission
+to create TokenReviews. Configure Kubernetes audit policy to log TokenReview
+at Metadata level or lower to avoid recording bearer tokens.
+
+For a caller in namespace `monitoring`, use a dedicated service account.
+Merge this fragment into the caller's Pod spec.
+
+```yaml
+serviceAccountName: reporter
+automountServiceAccountToken: false
+volumes:
+  - name: notify
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: https://notify.example.org
+            expirationSeconds: 600
+containers:
+  - name: reporter
+    # Keep your application image and other settings here.
+    volumeMounts:
+      - name: notify
+        mountPath: /var/run/notify
+        readOnly: true
+```
+
+Read the projected token on each send so rotation takes effect. For example,
+with curl 8.3 or later:
+
+```sh
+curl --fail-with-body --variable jwt@/var/run/notify/token \
+  --expand-header 'Authorization: Bearer {{jwt:trim}}' \
+  --json '{"grant":"monitoring","text":"Backup completed"}' \
+  https://notify.example.org/v1/messages
+```
+
+The gateway checks TokenReview authentication, returned audience and exact
+service account username. All pods using that account share its grants.
+Restrict who can run pods as that account or request tokens for it.
+
+## GitHub Actions
+
+Set the exact repository, numeric repository ID, ref, workflow path and event
+in the grant. For the sample, use a push to main in
+`.github/workflows/release.yml`. A different reusable job workflow is denied.
+Protect the trusted workflow and branch. Any step in an authorized job can
+request its OIDC token. The gateway verifies GitHub's signature, issuer,
+expiry and single audience before matching claims.
+
+Give the job `permissions: {id-token: write}`. This example step uses Python
+3 and an audience matching the policy. It needs no persistent secret.
+
+```yaml
+- name: Notify Slack
+  shell: python
+  run: |
+    import json, os, urllib.parse, urllib.request
+    origin = "https://notify.example.org"
+    uri = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    uri += ("&" if "?" in uri else "?") + urllib.parse.urlencode({"audience": origin})
+    request = urllib.request.Request(uri, headers={
+        "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    })
+    with urllib.request.urlopen(request, timeout=10) as response:
+        jwt = json.load(response)["value"]
+    message = json.dumps({"grant": "release", "text": "Release published"}).encode()
+    request = urllib.request.Request(origin + "/v1/messages", data=message, headers={
+        "Authorization": "Bearer " + jwt, "Content-Type": "application/json"
+    })
+    with urllib.request.urlopen(request, timeout=20) as response:
+        print(response.status)
+```

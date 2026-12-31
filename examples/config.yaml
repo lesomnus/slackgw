@@ -1,0 +1,20 @@
+audience: https://notify.example.org
+grants:
+  - name: release
+    display: Release CI
+    channel: C0123456789
+    perMinute: 10
+    github:
+      repository: example/widget
+      repositoryId: "123456789"
+      ref: refs/heads/main
+      workflow: .github/workflows/release.yml
+      event: push
+
+  - name: monitoring
+    display: Monitoring
+    channel: C0123456789
+    perMinute: 60
+    kubernetes:
+      namespace: monitoring
+      serviceAccount: reporter
