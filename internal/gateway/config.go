@@ -63,8 +63,15 @@ func Load(r io.Reader) (*Config, error) {
 	if d.Decode(new(any)) != io.EOF {
 		return nil, errors.New("expected a single YAML document")
 	}
-	if strings.TrimSpace(c.Audience) == "" || len(c.Grants) == 0 {
-		return nil, errors.New("audience and grants required")
+	if c.Grants == nil {
+		return nil, errors.New("grants required")
+	}
+	return validate(&c)
+}
+
+func validate(c *Config) (*Config, error) {
+	if strings.TrimSpace(c.Audience) == "" {
+		return nil, errors.New("audience required")
 	}
 	seen := map[string]bool{}
 	for i := range c.Grants {
@@ -92,5 +99,5 @@ func Load(r io.Reader) (*Config, error) {
 		// Smooth bursts to at most one request per second at the default Slack tier.
 		g.limiter = rate.NewLimiter(rate.Every(time.Minute/time.Duration(g.PerMinute)), 1)
 	}
-	return &c, nil
+	return c, nil
 }

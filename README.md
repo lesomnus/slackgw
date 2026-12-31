@@ -119,28 +119,59 @@ Protect the trusted workflow and branch. Any step in an authorized job can
 request its OIDC token. The gateway verifies GitHub's signature, issuer,
 expiry and single audience before matching claims.
 
-Give the job `permissions: {id-token: write}`. This example step uses Python
-3 and an audience matching the policy. It needs no persistent secret.
+Use a trusted, fixed gateway URL. The Action requests an OIDC token with
+the HTTPS origin as its audience. Do not derive the URL from event data.
+The job needs a runner with Node 24 action support and HTTPS access to
+the gateway. No checkout or stored bot credential is needed.
 
 ```yaml
-- name: Notify Slack
-  shell: python
-  run: |
-    import json, os, urllib.parse, urllib.request
-    origin = "https://notify.example.org"
-    uri = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-    uri += ("&" if "?" in uri else "?") + urllib.parse.urlencode({"audience": origin})
-    request = urllib.request.Request(uri, headers={
-        "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-    })
-    with urllib.request.urlopen(request, timeout=10) as response:
-        jwt = json.load(response)["value"]
-    message = json.dumps({"grant": "release", "text": "Release published"}).encode()
-    request = urllib.request.Request(origin + "/v1/messages", data=message, headers={
-        "Authorization": "Bearer " + jwt, "Content-Type": "application/json"
-    })
-    with urllib.request.urlopen(request, timeout=20) as response:
-        print(response.status)
+permissions:
+  id-token: write
+steps:
+  - uses: lesomnus/slackgw@v1
+    id: notify
+    with:
+      url: https://notify.example.org
+      grant: release
+      text: Release published
+```
+
+The action returns the message timestamp as `steps.notify.outputs.ts`.
+For immutable deployments pin the action to a reviewed commit.
+
+## Directory policies
+
+Instead of a static file, pass `-grants DIR -audience https://notify.example.org`.
+Each `*.yaml` file directly in DIR contains a list like the entries under
+`grants` in [the sample](examples/config.yaml). Names must be unique
+across files. Use a file containing `[]` to revoke all grants explicitly.
+
+Mount the entire ConfigMap directory without subPath. Every five seconds
+the process reads a single projected generation. It swaps valid policies
+atomically and keeps the last valid policy on read or validation errors.
+Initial load errors stop startup. Updates take effect after the volume
+refresh and the next poll. Unchanged grant rates preserve their buckets.
+In directory mode, internal `GET /metrics` exposes `slackgw_policy_info`
+with the active revision and `slackgw_policy_reload_success` (0 or 1).
+
+For offline checks use:
+
+```sh
+slackgw -grants grants -audience https://notify.example.org -check
+slackgw -grants grants -audience https://notify.example.org -tests tests
+```
+
+Test files are YAML lists too. Each grant needs an allowed and a denied
+case. Use either a complete `github` or `kubernetes` identity. These tests
+exercise matching after authentication and never contact external services.
+
+```yaml
+- grant: monitoring
+  kubernetes: {namespace: monitoring, serviceAccount: reporter}
+  want: C0123456789
+- grant: monitoring
+  kubernetes: {namespace: other, serviceAccount: reporter}
+  want: deny
 ```
 
 ## Container

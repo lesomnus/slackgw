@@ -1,0 +1,18 @@
+name: slackgw
+description: Send a plain-text message with a GitHub Actions OIDC identity
+inputs:
+  url:
+    description: HTTPS gateway origin (also used as the OIDC audience)
+    required: true
+  grant:
+    description: Name of a configured GitHub grant
+    required: true
+  text:
+    description: Plain-text message
+    required: true
+outputs:
+  ts:
+    description: Slack message timestamp
+runs:
+  using: node24
+  main: action/send.js
