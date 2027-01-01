@@ -94,3 +94,100 @@ func TestCases(t *testing.T) {
 		t.Fatal("wrong channel")
 	}
 }
+
+func TestInlineCases(t *testing.T) {
+	dir := t.TempDir()
+	const policy = `- name: demo
+  display: Demo
+  channel: C0123456789
+  perMinute: 10
+  kubernetes: {namespace: demo, serviceAccount: sender}
+  tests:
+    - kubernetes: {namespace: demo, serviceAccount: other}
+      want: deny
+- name: release
+  display: Release
+  channel: C1234567890
+  perMinute: 2
+  github: {repository: org/app, repositoryId: "123", ref: refs/heads/main, workflow: .github/workflows/test.yml, event: push}
+  tests:
+    - github: {repository: org/app, repositoryId: "123", ref: refs/heads/main, workflow: .github/workflows/test.yml, event: push}
+      want: C1234567890
+`
+	put(t, dir, "grants", policy)
+	c, err := Directory(dir, "aud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckCases(c, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ old, replacement, message string }{
+		{"serviceAccount: other", "serviceAccount: sender", "demo.tests[0]: expected deny, got C0123456789"},
+		{"want: C1234567890", "want: C0123456789", "release.tests[0]: expected C0123456789, got C1234567890"},
+		{"serviceAccount: other", "serviceAccount: ''", "invalid service account"},
+		{"want: deny", "want: ''", "want must be a channel ID or deny"},
+		{"want: deny", "grant: release\n      want: deny", "field grant not found"},
+	} {
+		put(t, dir, "grants", strings.Replace(policy, tc.old, tc.replacement, 1))
+		got, err := Directory(dir, "aud")
+		if err == nil {
+			err = CheckCases(got, "")
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("replacement %q: got %v, want %q", tc.replacement, err, tc.message)
+		}
+	}
+}
+
+func TestAdditionalCases(t *testing.T) {
+	c := sample(t)
+	if err := CheckCases(c, ""); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	const retired = `- grant: retired
+  kubernetes: {namespace: demo, serviceAccount: sender}
+  want: deny
+`
+	put(t, dir, "cases", retired)
+	path := filepath.Join(dir, "cases.yaml")
+	if err := CheckCases(c, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckCases(c, dir); err == nil {
+		t.Fatal("directory mode must still require full coverage")
+	}
+	put(t, dir, "cases", strings.Replace(retired, "deny", "C0123456789", 1))
+	if err := CheckCases(c, path); err == nil {
+		t.Fatal("allowed a retired grant")
+	}
+	put(t, dir, "cases", retired)
+	c.Grants[0].Tests = []grantCase{{GitHub: c.Grants[0].GitHub, Want: "deny"}}
+	if err := CheckCases(c, path); err == nil {
+		t.Fatal("external cases skipped inline cases")
+	}
+}
+
+func TestCheckOnlyEditsDoNotReload(t *testing.T) {
+	dir := t.TempDir()
+	const base = `- name: demo
+  display: Demo
+  channel: C0123456789
+  perMinute: 1
+  github: {repository: org/app, repositoryId: "123", ref: refs/heads/main, workflow: .github/workflows/test.yml, event: push}
+`
+	put(t, dir, "demo", base)
+	w, err := Watch(dir, "aud", "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := w.current.Load()
+	put(t, dir, "demo", base+`  tests:
+    - kubernetes: {namespace: demo, serviceAccount: sender}
+      want: C0123456789
+`)
+	if err := w.reload(); err != nil || before != w.current.Load() {
+		t.Fatalf("editing only a test changed the active policy: %v", err)
+	}
+}

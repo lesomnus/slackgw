@@ -25,11 +25,11 @@ func main() {
 
 func run() error {
 	path := flag.String("config", "config.yaml", "policy file")
-	check := flag.Bool("check", false, "validate configuration and exit")
+	check := flag.Bool("check", false, "validate configuration and run inline policy tests")
 	addr := flag.String("listen", ":8080", "HTTP listen address")
 	dir := flag.String("grants", "", "directory of YAML grant lists, reloaded every 5s")
 	audience := flag.String("audience", "", "expected token audience for -grants")
-	tests := flag.String("tests", "", "directory of offline policy cases (implies -check)")
+	tests := flag.String("tests", "", "additional test YAML file or full-coverage directory (implies -check)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
@@ -47,11 +47,11 @@ func run() error {
 		defer f.Close()
 		c, err = gateway.Load(f)
 	}
-	if err == nil && *tests != "" {
-		return gateway.CheckCases(c, *tests)
-	}
-	if err != nil || *check {
+	if err != nil {
 		return err
+	}
+	if *check || *tests != "" {
+		return gateway.CheckCases(c, *tests)
 	}
 	token := strings.TrimSpace(os.Getenv("SLACK_BOT_TOKEN"))
 	if !strings.HasPrefix(token, "xoxb-") || len(token) <= 5 {

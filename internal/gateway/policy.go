@@ -39,18 +39,9 @@ func readLists[T any](dir string) ([]T, error) {
 		if e.Type()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("unexpected symlink %s", e.Name())
 		}
-		buf, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		list, err := readList[T](filepath.Join(dir, e.Name()))
 		if err != nil {
 			return nil, err
-		}
-		d := yaml.NewDecoder(bytes.NewReader(buf))
-		d.KnownFields(true)
-		var list []T
-		if err := d.Decode(&list); err != nil {
-			return nil, fmt.Errorf("%s: %w", e.Name(), err)
-		}
-		if list == nil || d.Decode(new(any)) != io.EOF {
-			return nil, fmt.Errorf("expected one list in %s", e.Name())
 		}
 		found = true
 		out = append(out, list...)
@@ -69,49 +60,121 @@ func Directory(dir, audience string) (*Config, error) {
 	return validate(&Config{Audience: audience, Grants: grants})
 }
 
-type expectation struct {
-	Grant      string      `yaml:"grant"`
+func readList[T any](path string) ([]T, error) {
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	d := yaml.NewDecoder(bytes.NewReader(buf))
+	d.KnownFields(true)
+	var list []T
+	if err := d.Decode(&list); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if list == nil || d.Decode(new(any)) != io.EOF {
+		return nil, fmt.Errorf("expected one list in %s", path)
+	}
+	return list, nil
+}
+
+type grantCase struct {
 	Kubernetes *Kubernetes `yaml:"kubernetes"`
 	GitHub     *GitHub     `yaml:"github"`
 	Want       string      `yaml:"want"`
 }
 
-// CheckCases checks exact identities after authentication, without network calls.
-func CheckCases(c *Config, dir string) error {
-	tests, err := readLists[expectation](dir)
+type expectation struct {
+	Grant string    `yaml:"grant"`
+	Case  grantCase `yaml:",inline"`
+}
+
+func (t grantCase) check(g *Grant) error {
+	// A malformed caller must not make a denial test pass.
+	if err := validateIdentity(t.GitHub, t.Kubernetes); err != nil {
+		return err
+	}
+	if t.Want != "deny" && !channelPattern.MatchString(t.Want) {
+		return errors.New("want must be a channel ID or deny")
+	}
+	got := "deny"
+	if g != nil {
+		if k := t.Kubernetes; k != nil && g.Kubernetes != nil && k.username() == g.Kubernetes.username() {
+			got = g.Channel
+		}
+		if h := t.GitHub; h != nil && g.GitHub != nil && g.GitHub.matches(claims{
+			Repository: h.Repository, ID: h.RepositoryID, Ref: h.Ref,
+			Workflow: h.Repository + "/" + h.Workflow + "@" + h.Ref, Event: h.Event,
+		}) {
+			got = g.Channel
+		}
+	}
+	if got != t.Want {
+		return fmt.Errorf("expected %s, got %s", t.Want, got)
+	}
+	return nil
+}
+
+// CheckCases runs only the supplied cases, after authentication and without network calls.
+// Inline cases always target their enclosing grant. External cases can cover revoked grants.
+func CheckCases(c *Config, path string) error {
+	grants := make(map[string]*Grant, len(c.Grants))
+	type coverage struct{ allow, deny bool }
+	covered := make(map[string]coverage)
+	check := func(name string, t grantCase) error {
+		if err := t.check(grants[name]); err != nil {
+			return err
+		}
+		seen := covered[name]
+		if t.Want == "deny" {
+			seen.deny = true
+		} else {
+			seen.allow = true
+		}
+		covered[name] = seen
+		return nil
+	}
+	for i := range c.Grants {
+		g := &c.Grants[i]
+		grants[g.Name] = g
+		for j, t := range g.Tests {
+			if err := check(g.Name, t); err != nil {
+				return fmt.Errorf("%s.tests[%d]: %w", g.Name, j, err)
+			}
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	checked := map[string]bool{}
-	denied := map[string]bool{}
+	var tests []expectation
+	switch {
+	case info.IsDir():
+		tests, err = readLists[expectation](path)
+	case info.Mode().IsRegular():
+		tests, err = readList[expectation](path)
+	default:
+		return fmt.Errorf("%s: expected a test file or directory", path)
+	}
+	if err != nil {
+		return err
+	}
 	for i, t := range tests {
-		if (t.GitHub == nil) == (t.Kubernetes == nil) || t.Grant == "" || t.Want == "" {
-			return fmt.Errorf("invalid test %d", i+1)
+		if !namePattern.MatchString(t.Grant) {
+			return fmt.Errorf("%s[%d]: invalid grant name", path, i)
 		}
-		got := "deny"
-		for _, g := range c.Grants {
-			if g.Name != t.Grant {
-				continue
-			}
-			if k := t.Kubernetes; k != nil && g.Kubernetes != nil && k.username() == g.Kubernetes.username() {
-				got = g.Channel
-			}
-			if h := t.GitHub; h != nil && g.GitHub != nil && g.GitHub.matches(claims{Repository: h.Repository, ID: h.RepositoryID, Ref: h.Ref, Workflow: h.Repository + "/" + h.Workflow + "@" + h.Ref, Event: h.Event}) {
-				got = g.Channel
-			}
-		}
-		if got != t.Want {
-			return fmt.Errorf("test %d for %s: expected %s, got %s", i+1, t.Grant, t.Want, got)
-		}
-		if got != "deny" {
-			checked[t.Grant] = true
-		} else {
-			denied[t.Grant] = true
+		if err := check(t.Grant, t.Case); err != nil {
+			return fmt.Errorf("%s[%d] for %s: %w", path, i, t.Grant, err)
 		}
 	}
-	for _, g := range c.Grants {
-		if !checked[g.Name] || !denied[g.Name] {
-			return fmt.Errorf("missing allow or deny test for %s", g.Name)
+	// Existing -tests DIR users rely on both outcomes being covered for every grant.
+	if info.IsDir() {
+		for _, g := range c.Grants {
+			if seen := covered[g.Name]; !seen.allow || !seen.deny {
+				return fmt.Errorf("missing allow or deny test for %s", g.Name)
+			}
 		}
 	}
 	return nil

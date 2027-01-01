@@ -26,6 +26,7 @@ type Grant struct {
 	AllowReplies bool        `yaml:"allowReplies,omitempty"`
 	GitHub       *GitHub     `yaml:"github"`
 	Kubernetes   *Kubernetes `yaml:"kubernetes"`
+	Tests        []grantCase `yaml:"tests,omitempty" json:"-"`
 	limiter      *rate.Limiter
 }
 
@@ -70,6 +71,20 @@ func Load(r io.Reader) (*Config, error) {
 	return validate(&c)
 }
 
+func validateIdentity(h *GitHub, k *Kubernetes) error {
+	if (h == nil) == (k == nil) {
+		return errors.New("specify exactly one identity")
+	}
+	if h != nil {
+		if !repoPattern.MatchString(h.Repository) || !idPattern.MatchString(h.RepositoryID) || !strings.HasPrefix(h.Ref, "refs/") || !workflowPattern.MatchString(h.Workflow) || h.Event == "" {
+			return errors.New("invalid GitHub identity")
+		}
+	} else if !namePattern.MatchString(k.Namespace) || k.ServiceAccount == "" || strings.Contains(k.ServiceAccount, ":") {
+		return errors.New("invalid service account")
+	}
+	return nil
+}
+
 func validate(c *Config) (*Config, error) {
 	if strings.TrimSpace(c.Audience) == "" {
 		return nil, errors.New("audience required")
@@ -87,18 +102,8 @@ func validate(c *Config) (*Config, error) {
 		if g.AllowReplies && g.PerMinute != 60 {
 			return nil, fmt.Errorf("%s: threaded delivery requires perMinute 60", g.Name)
 		}
-		if (g.GitHub == nil) == (g.Kubernetes == nil) {
-			return nil, fmt.Errorf("%s: specify exactly one identity", g.Name)
-		}
-		if h := g.GitHub; h != nil {
-			if !repoPattern.MatchString(h.Repository) || !idPattern.MatchString(h.RepositoryID) || !strings.HasPrefix(h.Ref, "refs/") || !workflowPattern.MatchString(h.Workflow) || h.Event == "" {
-				return nil, fmt.Errorf("%s: invalid GitHub identity", g.Name)
-			}
-		}
-		if k := g.Kubernetes; k != nil {
-			if !namePattern.MatchString(k.Namespace) || k.ServiceAccount == "" || strings.Contains(k.ServiceAccount, ":") {
-				return nil, fmt.Errorf("%s: invalid service account", g.Name)
-			}
+		if err := validateIdentity(g.GitHub, g.Kubernetes); err != nil {
+			return nil, fmt.Errorf("%s: %w", g.Name, err)
 		}
 		// Smooth bursts to at most one request per second at the default Slack tier.
 		g.limiter = rate.NewLimiter(rate.Every(time.Minute/time.Duration(g.PerMinute)), 1)
