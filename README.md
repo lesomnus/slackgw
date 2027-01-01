@@ -174,7 +174,7 @@ the gateway. No checkout or stored bot credential is needed.
 permissions:
   id-token: write
 steps:
-  - uses: lesomnus/slackgw@v2
+  - uses: lesomnus/slackgw@main
     id: notify
     with:
       url: https://notify.example.org
@@ -188,7 +188,7 @@ replies to the message above. Steps that follow each other closely need a
 grant rate that allows it, or the gateway answers 429.
 
 ```yaml
-  - uses: lesomnus/slackgw@v2
+  - uses: lesomnus/slackgw@main
     with:
       url: https://notify.example.org
       grant: release
