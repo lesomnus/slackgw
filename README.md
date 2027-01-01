@@ -184,10 +184,19 @@ with the active revision and `slackgw_policy_reload_success` (0 or 1).
 
 ### Offline policy tests
 
-Add an optional `tests` list to a grant in either policy format. Each case
-uses the enclosing grant name. Supply one complete caller identity and
-the expected Slack channel ID or `deny`. A grant can have just one case
-or none. For example, a reporter from a separate namespace should be denied.
+Most grants need no inline tests. Add a case when you can name the
+mistake it should catch. Skip cases that simply copy the caller and
+channel and change in step with the grant. Avoid inventing a different
+branch or service account just to pair an allow case with a denial.
+
+For example, the `monitoring` and `staging` namespaces each have a
+`reporter` service account. Only the one in `monitoring` may post
+production alerts. The case below catches a change to `staging` in
+the grant's namespace.
+
+Add `tests` to the grant in either policy format. Each case inherits the
+grant name and supplies one complete caller identity and the expected
+Slack channel ID or `deny`.
 
 ```yaml
 - name: monitoring
