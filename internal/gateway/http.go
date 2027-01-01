@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,116 +30,127 @@ func New(c *Config, a *Auth, token string, logger *slog.Logger) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
-	mux.HandleFunc("POST /v1/messages", s.send)
+	mux.HandleFunc("POST /v1/{grant}/chat.postMessage", s.send)
 	return mux
 }
 
+// Keys that select the destination, the sender or the credential.
+var reserved = []string{"channel", "username", "icon_url", "icon_emoji", "as_user", "token"}
+
+// decode requires a single JSON object. Callers must forward the re-marshalled
+// map, never the raw bytes, so that duplicate keys cannot reach Slack.
+func decode(r io.Reader) (map[string]json.RawMessage, bool) {
+	var payload map[string]json.RawMessage
+	d := json.NewDecoder(r)
+	if d.Decode(&payload) != nil || payload == nil || d.Decode(new(any)) != io.EOF {
+		return nil, false
+	}
+	for _, key := range reserved {
+		if _, ok := payload[key]; ok {
+			return nil, false
+		}
+	}
+	return payload, true
+}
+
 func (s *server) send(w http.ResponseWriter, r *http.Request) {
-	status := http.StatusBadRequest
-	var grant, principal, ts string
-	sent := 0
+	status, code := http.StatusBadRequest, "invalid_payload"
+	var grant, principal string
+	var relayed *slackResponse
 	defer func() {
-		s.log.Info("message", "grant", grant, "principal", principal, "status", status, "ts", ts, "sent", sent)
+		attrs := []any{"grant", grant, "principal", principal, "status", status}
+		var body []byte
+		if relayed != nil {
+			body = relayed.body
+			attrs = append(attrs, "ok", relayed.OK, "ts", relayed.TS, "error", fmt.Sprintf("%.64s", relayed.Error))
+		} else {
+			body, _ = json.Marshal(map[string]any{"ok": false, "error": code})
+		}
+		s.log.Info("message", attrs...)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		if status == 200 {
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": ts, "sent": sent})
-		} else {
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": http.StatusText(status), "sent": sent})
-		}
+		w.Write(body)
 	}()
-	var msg message
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
-	d.DisallowUnknownFields()
-	if d.Decode(&msg) != nil || d.Decode(new(any)) != io.EOF || !msg.valid() {
+	payload, ok := decode(http.MaxBytesReader(w, r.Body, 256<<10))
+	if !ok {
 		return
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" || len(r.Header.Values("Authorization")) != 1 {
-		status = 401
+		status, code = 401, "invalid_auth"
 		return
 	}
-	g, ok := s.grants[msg.Grant]
+	g, ok := s.grants[r.PathValue("grant")]
 	if !ok {
-		status = 403
+		status, code = 403, "not_allowed"
 		return
 	}
 	grant = g.Name
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	var err error
 	principal, err = s.auth.check(ctx, g, token)
 	switch {
 	case err == errInvalid:
-		status = 401
+		status, code = 401, "invalid_auth"
 	case err != nil:
-		status = 503
+		status, code = 503, "review_unavailable"
 	case principal == "":
-		status = 403
-	case len(msg.Replies) > 0 && !g.AllowReplies:
-		status = 403
+		status, code = 403, "not_allowed"
 	case !g.limiter.Allow():
-		status = 429
+		status, code = 429, "rate_limited"
 	default:
-		ts, status = s.post(ctx, w, g, msg.content, "")
-		if status != 200 {
+		relayed, err = s.post(ctx, g, payload)
+		if err != nil {
+			status, code = 502, "slack_unavailable"
 			return
 		}
-		sent++
-		for _, reply := range msg.Replies {
-			if err := g.limiter.Wait(ctx); err != nil {
-				status = 429
-				return
-			}
-			_, status = s.post(ctx, w, g, reply, ts)
-			if status != 200 {
-				return
-			}
-			sent++
+		status = relayed.status
+		if relayed.retryAfter != "" {
+			w.Header().Set("Retry-After", relayed.retryAfter)
 		}
 	}
 }
 
-func plain(text string) map[string]string {
-	return map[string]string{"type": "plain_text", "text": text}
+type slackResponse struct {
+	status     int
+	retryAfter string
+	body       []byte
+
+	OK    bool   `json:"ok"`
+	TS    string `json:"ts"`
+	Error string `json:"error"`
 }
 
-func (s *server) post(ctx context.Context, w http.ResponseWriter, g Grant, c content, parent string) (string, int) {
-	// The notification fallback contains no caller input. Never accept raw blocks.
-	label := g.Display
-	payload := map[string]any{
-		"channel": g.Channel, "text": g.Display, "mrkdwn": false, "parse": "none",
-		"unfurl_links": false, "unfurl_media": false,
-	}
-	if parent != "" {
-		payload["thread_ts"] = parent
-		label = ""
-	}
-	payload["blocks"] = c.blocks(label)
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://slack.com/api/chat.postMessage", bytes.NewReader(body))
+func (s *server) post(ctx context.Context, g Grant, payload map[string]json.RawMessage) (*slackResponse, error) {
+	payload["channel"], _ = json.Marshal(g.Channel)
+	payload["username"], _ = json.Marshal(g.Display)
+	data, err := json.Marshal(payload)
 	if err != nil {
-		return "", 502
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://slack.com/api/chat.postMessage", bytes.NewReader(data))
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("Authorization", "Bearer "+s.token)
 	res, err := s.client.Do(req)
 	if err != nil {
-		return "", 502
+		return nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == 429 {
-		if retry := res.Header.Get("Retry-After"); retry != "" {
-			w.Header().Set("Retry-After", retry)
-		}
-		return "", 429
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if err != nil {
+		return nil, err
 	}
-	var result struct {
-		OK bool   `json:"ok"`
-		TS string `json:"ts"`
+	var out *slackResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
 	}
-	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&result) != nil || !result.OK || result.TS == "" {
-		return "", 502
+	if out == nil {
+		return nil, errors.New("expected a JSON object")
 	}
-	return result.TS, 200
+	out.status, out.retryAfter, out.body = res.StatusCode, res.Header.Get("Retry-After"), body
+	return out, nil
 }

@@ -1,14 +1,16 @@
 # slackgw
 
-Send plain text to Slack from Kubernetes pods and GitHub Actions. One gateway
-holds the bot token. A YAML grant binds one workload identity to one channel,
-a service label and a send rate. All messages appear under the same bot.
+Post to Slack from Kubernetes pods and GitHub Actions. One gateway holds the
+bot token and forwards `chat.postMessage` payloads. A YAML grant binds one
+workload identity to one channel, a sender name and a send rate.
 
 ## Run
 
 Use Go 1.27 or build the Dockerfile. Install a Slack bot with
-[`chat:write`](https://docs.slack.dev/reference/methods/chat.postMessage/)
-and invite it to the destination channels. Inject its bot token through
+[`chat:write`](https://docs.slack.dev/reference/scopes/chat.write/) and
+[`chat:write.customize`](https://docs.slack.dev/reference/scopes/chat.write.customize/)
+and invite it to the destination channels. The second scope lets the gateway
+set the sender name of each grant. Inject the bot token through
 `SLACK_BOT_TOKEN` from your secret manager. Keep it out of YAML and logs.
 
 ```sh
@@ -34,65 +36,79 @@ Use a distinct audience for each deployment. The health probe
 ## Send
 
 ```http
-POST /v1/messages
+POST /v1/monitoring/chat.postMessage
 Authorization: Bearer <workload JWT>
 Content-Type: application/json
 
-{"grant":"monitoring","text":"Backup completed"}
+{"text":"Backup completed"}
 ```
 
-The text must be nonblank, with at most
-3,000 Unicode code points and a total request size up to 256 KiB. The gateway
-creates a Block Kit plain-text header and section. The notification fallback
-contains only the trusted service label. The sender cannot supply a channel,
-blocks, a display name or Slack formatting.
-
-### Structured messages
-
-Send optional plain-text fields, a context line and a table. The first
-row contains headings. The first column wraps and the rest align right.
+The path names the grant. The body is a Slack
+[`chat.postMessage`](https://docs.slack.dev/reference/methods/chat.postMessage/)
+payload, one JSON object of up to 256 KiB. For example, with a labeled link:
 
 ```json
 {
-  "grant": "monitoring",
-  "text": "Weekly traffic",
-  "fields": ["Requests\n12,840", "Sites\n8"],
-  "context": "Last seven days",
-  "replies": [
-    {"text": "By site", "table": [["Site", "Requests"], ["example.org", "12,840"]]}
-  ]
+  "text": "Backup completed",
+  "blocks": [{
+    "type": "rich_text",
+    "elements": [{
+      "type": "rich_text_section",
+      "elements": [
+        {"type": "text", "text": "Backup completed. "},
+        {"type": "link", "url": "https://example.org/backups/42", "text": "Open report"}
+      ]
+    }]
+  }]
 }
 ```
 
-Each message allows up to ten fields of 2,000 characters each, one context
-line of 2,000 characters and one rectangular table of 2–100 rows, 1–20
-columns and 10,000 characters total (1,000 per cell). Send a list of up
-to 15 replies with the same content schema. The gateway validates all pages
-before posting. Threading requires explicit `allowReplies: true` and
-`perMinute: 60` on the grant. Each reply consumes quota and is sent only
-under the parent created by that request. The gateway paces delivery within
-a 45-second deadline. Responses include `sent`, the number of acknowledged
-messages. Do not replay a partially delivered batch automatically.
-The GitHub Action accepts simple text. Use HTTP for structured requests.
+To reply in a thread, send another request with `thread_ts` set to the `ts`
+of the first response.
 
-| HTTP | Meaning |
-| --- | --- |
-| 200 | Slack accepted the message, e.g. `{"ok":true,"ts":"1.23"}` |
-| 400 | Invalid payload or size |
-| 401 | Missing or unverifiable credential |
-| 403 | Unknown grant or identity mismatch |
-| 429 | Local or Slack rate limit |
-| 502 | Slack delivery failed or could not be confirmed |
-| 503 | Kubernetes review unavailable |
+The gateway sets `channel` and `username` from the grant's `channel` and
+`display`. It rejects payloads that contain `channel`, `username`, `icon_url`,
+`icon_emoji`, `as_user` or `token`. Everything else is forwarded without
+validation. This has the following limits:
+
+- A caller can use mentions, labeled links, buttons and images within its
+  own channel.
+- A caller can reply to any thread in that channel.
+- Grants that share a channel are distinguished only by sender name.
+
+### Responses
+
+The gateway relays Slack's HTTP status, JSON body and `Retry-After` header.
+Slack reports most rejections as HTTP 200 with `"ok": false`, so always check
+`ok`. `curl --fail` alone does not detect them.
+
+| HTTP | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"ok":true,"ts":"1.23",...}` | Slack accepted the message |
+| 200 | `{"ok":false,"error":"channel_not_found"}` | Slack rejected the message |
+| Other | Slack's JSON body | Relayed from Slack, e.g. 429 `ratelimited` |
+
+The gateway reports its own errors in the same shape.
+
+| HTTP | `error` | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_payload` | Not one JSON object, too large or a rejected key |
+| 401 | `invalid_auth` | Missing or unverifiable credential |
+| 403 | `not_allowed` | Unknown grant or identity mismatch |
+| 429 | `rate_limited` | Grant's send rate exceeded |
+| 502 | `slack_unavailable` | Slack delivery failed or could not be confirmed |
+| 503 | `review_unavailable` | Kubernetes review unavailable |
 
 Each grant has a per-process token bucket of size one. `perMinute: 10`
-allows one send every six seconds. Replicas have independent limits and
-multiple grants may share Slack's channel limit. Failed attempts consume
-capacity. Delivery is synchronous with no queue, deduplication or automatic
-retries. Retrying after an ambiguous failure may duplicate a message.
+allows one send every six seconds. Each thread reply is a separate send.
+Replicas have independent limits and multiple grants may share Slack's
+channel limit. Failed attempts consume capacity. Delivery is synchronous with
+no queue, deduplication or automatic retries. Retrying after an ambiguous
+failure may duplicate a message.
 
-JSON audit records include the grant, authorized principal, status and Slack
-timestamp. They omit credentials, message bodies and upstream error bodies.
+JSON audit records include the grant, authorized principal and status. For
+relayed responses they add Slack's `ok`, timestamp and error code. They omit
+credentials and message bodies.
 
 ## Kubernetes
 
@@ -130,9 +146,11 @@ with curl 8.3 or later:
 ```sh
 curl --fail-with-body --variable jwt@/var/run/notify/token \
   --expand-header 'Authorization: Bearer {{jwt:trim}}' \
-  --json '{"grant":"monitoring","text":"Backup completed"}' \
-  https://notify.example.org/v1/messages
+  --json '{"text":"Backup completed"}' \
+  https://notify.example.org/v1/monitoring/chat.postMessage | jq -e .ok
 ```
+
+`jq -e` fails when the gateway or Slack rejects the message.
 
 The gateway checks TokenReview authentication, returned audience and exact
 service account username. All pods using that account share its grants.
@@ -164,7 +182,25 @@ steps:
       text: Release published
 ```
 
-The action returns the message timestamp as `steps.notify.outputs.ts`.
+Set `payload` instead of `text` to send a full `chat.postMessage` payload.
+Use `toJSON` for values from expressions so they stay valid JSON. This step
+replies to the message above. Steps that follow each other closely need a
+grant rate that allows it, or the gateway answers 429.
+
+```yaml
+  - uses: lesomnus/slackgw@v1
+    with:
+      url: https://notify.example.org
+      grant: release
+      payload: |
+        {
+          "text": ${{ toJSON(github.ref_name) }},
+          "thread_ts": "${{ steps.notify.outputs.ts }}"
+        }
+```
+
+The action returns the message timestamp as `steps.notify.outputs.ts`. It
+fails when the gateway or Slack rejects the message.
 For immutable deployments pin the action to a reviewed commit.
 
 ## Directory policies
