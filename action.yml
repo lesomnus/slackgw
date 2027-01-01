@@ -1,5 +1,5 @@
 name: slackgw
-description: Send a plain-text message with a GitHub Actions OIDC identity
+description: Post a Slack message with a GitHub Actions OIDC identity
 inputs:
   url:
     description: HTTPS gateway origin (also used as the OIDC audience)
@@ -8,8 +8,11 @@ inputs:
     description: Name of a configured GitHub grant
     required: true
   text:
-    description: Plain-text message
-    required: true
+    description: Message text. Set exactly one of text and payload.
+    required: false
+  payload:
+    description: Slack chat.postMessage payload as a JSON object
+    required: false
 outputs:
   ts:
     description: Slack message timestamp

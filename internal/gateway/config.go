@@ -19,15 +19,14 @@ type Config struct {
 }
 
 type Grant struct {
-	Name         string      `yaml:"name"`
-	Channel      string      `yaml:"channel"`
-	Display      string      `yaml:"display"`
-	PerMinute    int         `yaml:"perMinute"`
-	AllowReplies bool        `yaml:"allowReplies,omitempty"`
-	GitHub       *GitHub     `yaml:"github"`
-	Kubernetes   *Kubernetes `yaml:"kubernetes"`
-	Tests        []grantCase `yaml:"tests,omitempty" json:"-"`
-	limiter      *rate.Limiter
+	Name       string      `yaml:"name"`
+	Channel    string      `yaml:"channel"`
+	Display    string      `yaml:"display"`
+	PerMinute  int         `yaml:"perMinute"`
+	GitHub     *GitHub     `yaml:"github"`
+	Kubernetes *Kubernetes `yaml:"kubernetes"`
+	Tests      []grantCase `yaml:"tests,omitempty" json:"-"`
+	limiter    *rate.Limiter
 }
 
 type GitHub struct {
@@ -98,9 +97,6 @@ func validate(c *Config) (*Config, error) {
 		seen[g.Name] = true
 		if !channelPattern.MatchString(g.Channel) || strings.TrimSpace(g.Display) == "" || len([]rune(g.Display)) > 100 || strings.IndexFunc(g.Display, unicode.IsControl) >= 0 || g.PerMinute < 1 || g.PerMinute > 60 {
 			return nil, fmt.Errorf("%s: invalid channel, display or perMinute", g.Name)
-		}
-		if g.AllowReplies && g.PerMinute != 60 {
-			return nil, fmt.Errorf("%s: threaded delivery requires perMinute 60", g.Name)
 		}
 		if err := validateIdentity(g.GitHub, g.Kubernetes); err != nil {
 			return nil, fmt.Errorf("%s: %w", g.Name, err)
