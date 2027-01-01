@@ -198,10 +198,13 @@ Add `tests` to the grant in either policy format. Each case inherits the
 grant name and supplies one complete caller identity and the expected
 Slack channel ID or `deny`.
 
+Add the Slack channel name as a comment next to its ID so reviewers can
+see where messages go. The gateway uses only the ID for delivery.
+
 ```yaml
 - name: monitoring
   display: Monitoring
-  channel: C0123456789
+  channel: C0123456789  # #production-alerts
   perMinute: 10
   kubernetes: {namespace: monitoring, serviceAccount: reporter}
   tests:
