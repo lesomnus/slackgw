@@ -243,7 +243,9 @@ docker run --rm -v "$PWD/examples/config.yaml:/config.yaml:ro" \
   ghcr.io/lesomnus/slackgw:latest -check
 ```
 
-Use the image digest for reproducible deployments.
+The `latest` tag follows `main`. Each `main` commit is also tagged with its
+full commit SHA, and each `v*` Git tag with its own name. Use the image digest
+for reproducible deployments. The CI run summary lists it.
 
 ## License
 
