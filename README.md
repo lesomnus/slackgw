@@ -182,25 +182,43 @@ refresh and the next poll. Unchanged grant rates preserve their buckets.
 In directory mode, internal `GET /metrics` exposes `slackgw_policy_info`
 with the active revision and `slackgw_policy_reload_success` (0 or 1).
 
-For offline checks use:
+### Offline policy tests
 
-```sh
-slackgw -grants grants -audience https://notify.example.org -check
-slackgw -grants grants -audience https://notify.example.org -tests tests
-```
-
-Test files are YAML lists too. Each grant needs an allowed and a denied
-case. Use either a complete `github` or `kubernetes` identity. These tests
-exercise matching after authentication and never contact external services.
+Add an optional `tests` list to a grant in either policy format. Each case
+uses the enclosing grant name. Supply one complete caller identity and
+the expected Slack channel ID or `deny`. A grant can have just one case
+or none. For example, a reporter from a separate namespace should be denied.
 
 ```yaml
-- grant: monitoring
+- name: monitoring
+  display: Monitoring
+  channel: C0123456789
+  perMinute: 10
   kubernetes: {namespace: monitoring, serviceAccount: reporter}
-  want: C0123456789
-- grant: monitoring
-  kubernetes: {namespace: other, serviceAccount: reporter}
+  tests:
+    - kubernetes: {namespace: staging, serviceAccount: reporter}
+      want: deny
+```
+
+Run `slackgw -grants grants -audience https://notify.example.org -check`
+or `slackgw -config config.yaml -check`. The CLI validates the policy and
+checks the listed identities after authentication, entirely offline.
+The server never runs the cases. Editing only tests leaves the active
+revision and rate limits unchanged.
+
+To keep a case after a grant is removed, put it in a separate YAML list
+with an explicit `grant` and pass `-tests tests.yaml` to the CLI.
+
+```yaml
+- grant: retired
+  kubernetes: {namespace: monitoring, serviceAccount: old-reporter}
   want: deny
 ```
+
+`-tests` implies `-check` and includes inline cases. Passing a directory
+(`-tests tests/`) retains the full coverage requirement for existing
+suites. Every grant then needs an allowed and a denied case across the
+inline and external tests.
 
 ## Container
 
